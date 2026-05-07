@@ -1,0 +1,498 @@
+
+<canvas id="c" style="display:block;border-radius:8px;cursor:crosshair;touch-action:none;width:100%;max-width:680px;margin:0 auto;"></canvas>
+<div id="ui" style="max-width:680px;margin:0 auto;padding:8px 0 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+  <div id="scoreboard" style="font-family:var(--font-mono);font-size:13px;color:var(--color-text-secondary);"></div>
+  <div style="display:flex;gap:8px;">
+    <button id="pauseBtn" onclick="togglePause()" style="font-size:12px;padding:4px 12px;">Pause</button>
+    <button onclick="restartGame()" style="font-size:12px;padding:4px 12px;">Restart</button>
+  </div>
+</div>
+<div style="max-width:680px;margin:4px auto 0;font-size:11px;color:var(--color-text-secondary);font-family:var(--font-sans);">
+  Move mouse / tap to aim &nbsp;•&nbsp; Click / tap to shoot &nbsp;•&nbsp; Hold longer for more power
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+const W = 680, H = 420;
+canvas.width = W; canvas.height = H;
+
+// ─── CONSTANTS ─────────────────────────────────────────────────────────────
+const GRAVITY = 0.38;
+const BALL_R = 13;
+const HOOP_X = W * 0.72;
+const HOOP_Y = 155;
+const HOOP_W = 52;
+const HOOP_H = 4;
+const RIM_L = HOOP_X - HOOP_W/2;
+const RIM_R = HOOP_X + HOOP_W/2;
+const NET_BOTTOM = HOOP_Y + 44;
+const BACKBOARD_X = RIM_R + 14;
+const COURT_Y = H - 70;
+const PLAYER_X = 100;
+const PLAYER_Y = COURT_Y - 44;
+
+// ─── STATE ──────────────────────────────────────────────────────────────────
+let state, score, clock, timer, missed, streak, highStreak, highScore, paused;
+let mouseX, mouseY, charging, chargeStart;
+let ball, particles, scorePopups, defenders;
+let animId, level, shotsLeft;
+
+function initGame() {
+  state = 'aiming';  // aiming | charging | flying | scored | missed
+  score = 0; clock = 30; missed = 0; streak = 0;
+  highStreak = highStreak || 0; highScore = highScore || 0;
+  paused = false; level = 1; shotsLeft = 0;
+  ball = { x: PLAYER_X, y: PLAYER_Y - 10, vx: 0, vy: 0, spin: 0, trail: [] };
+  particles = []; scorePopups = [];
+  defenders = [makeDefender()];
+  mouseX = W/2; mouseY = 200;
+  chargeStart = 0; charging = false;
+  clearInterval(timer);
+  timer = setInterval(() => { if (!paused && state !== 'over') { clock--; if (clock <= 0) endGame(); } }, 1000);
+  updateUI();
+}
+
+function makeDefender() {
+  return { x: HOOP_X - 130 - Math.random()*60, y: COURT_Y - 55, w: 22, h: 55, dir: 1, speed: 1.2 + level*0.3 };
+}
+
+// ─── PHYSICS ─────────────────────────────────────────────────────────────────
+function resetBall() {
+  ball = { x: PLAYER_X, y: PLAYER_Y - 10, vx: 0, vy: 0, spin: 0, trail: [] };
+  state = 'aiming';
+}
+
+function shoot(power, angle) {
+  const spd = 5 + power * 13;
+  ball.vx = Math.cos(angle) * spd;
+  ball.vy = Math.sin(angle) * spd;
+  ball.spin = (Math.random() - 0.5) * 0.4;
+  state = 'flying';
+  shotsLeft++;
+}
+
+function checkHoop() {
+  // Ball passes through hoop zone
+  const cx = ball.x, cy = ball.y;
+  const inX = cx > RIM_L + 4 && cx < RIM_R - 4;
+  const nearY = Math.abs(cy - HOOP_Y) < 8;
+  const movingDown = ball.vy > 0;
+  if (inX && nearY && movingDown) return 'swish';
+
+  // Rim bounce
+  const distL = Math.hypot(cx - RIM_L, cy - HOOP_Y);
+  const distR = Math.hypot(cx - RIM_R, cy - HOOP_Y);
+  if (distL < BALL_R || distR < BALL_R) {
+    const rim = distL < distR ? {x: RIM_L, y: HOOP_Y} : {x: RIM_R, y: HOOP_Y};
+    const nx = (cx - rim.x) / Math.hypot(cx - rim.x, cy - rim.y);
+    const ny = (cy - rim.y) / Math.hypot(cx - rim.x, cy - rim.y);
+    const dot = ball.vx * nx + ball.vy * ny;
+    ball.vx = (ball.vx - 2*dot*nx) * 0.55;
+    ball.vy = (ball.vy - 2*dot*ny) * 0.55;
+    spawnParticles(cx, cy, '#e85d04', 5);
+  }
+
+  // Backboard
+  if (cx + BALL_R > BACKBOARD_X && cy > HOOP_Y - 50 && cy < HOOP_Y + 30) {
+    ball.vx = -Math.abs(ball.vx) * 0.6;
+    spawnParticles(cx, cy, '#aaa', 4);
+  }
+  return null;
+}
+
+function checkDefender() {
+  for (const d of defenders) {
+    if (ball.x + BALL_R > d.x && ball.x - BALL_R < d.x + d.w &&
+        ball.y + BALL_R > d.y && ball.y - BALL_R < d.y + d.h) {
+      ball.vx = -ball.vx * 0.5;
+      ball.vy = -Math.abs(ball.vy) * 0.4;
+      spawnParticles(ball.x, ball.y, '#e85d04', 8);
+      return true;
+    }
+  }
+  return false;
+}
+
+// ─── PARTICLES ───────────────────────────────────────────────────────────────
+function spawnParticles(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    particles.push({
+      x, y, vx: (Math.random()-0.5)*5, vy: (Math.random()-1.5)*4,
+      life: 1, color, r: 2 + Math.random()*3
+    });
+  }
+}
+
+function spawnScorePopup(pts, x, y, label) {
+  scorePopups.push({ x, y, pts, label, life: 1, vy: -1.5 });
+}
+
+// ─── UPDATE ───────────────────────────────────────────────────────────────────
+function update() {
+  if (paused || state === 'over') return;
+
+  // Defenders
+  for (const d of defenders) {
+    d.x += d.dir * d.speed;
+    if (d.x < W*0.35 || d.x > HOOP_X - 60) d.dir *= -1;
+  }
+
+  if (state === 'flying') {
+    ball.trail.push({x: ball.x, y: ball.y});
+    if (ball.trail.length > 14) ball.trail.shift();
+
+    ball.vy += GRAVITY;
+    ball.x += ball.vx;
+    ball.y += ball.vy;
+    ball.spin += 0.1;
+
+    checkDefender();
+    const hit = checkHoop();
+
+    if (hit === 'swish') {
+      // Points
+      const dist = Math.hypot(PLAYER_X - HOOP_X, PLAYER_Y - HOOP_Y);
+      const is3 = dist > 220;
+      const pts = is3 ? 3 : 2;
+      score += pts; streak++;
+      if (streak > highStreak) highStreak = streak;
+      const bonus = streak >= 3 ? ' 🔥' : '';
+      spawnScorePopup(pts, HOOP_X, HOOP_Y - 30, (is3 ? '3 pts!' : '2 pts!') + bonus);
+      spawnParticles(HOOP_X, HOOP_Y, '#f6bd60', 20);
+      state = 'scored';
+      if (score > highScore) highScore = score;
+      // Add defender every 5 points
+      if (score % 10 === 0 && defenders.length < 3) {
+        level++; defenders.push(makeDefender());
+      }
+      setTimeout(resetBall, 700);
+    }
+
+    // Floor
+    if (ball.y + BALL_R > COURT_Y) {
+      state = 'missed'; streak = 0;
+      spawnScorePopup(0, ball.x, ball.y - 30, 'Miss!');
+      spawnParticles(ball.x, COURT_Y, '#888', 8);
+      setTimeout(resetBall, 600);
+    }
+
+    // Out of bounds
+    if (ball.x < -50 || ball.x > W + 50 || ball.y < -200) {
+      state = 'missed'; streak = 0;
+      setTimeout(resetBall, 300);
+    }
+  }
+
+  // Particles
+  particles = particles.filter(p => p.life > 0);
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy; p.vy += 0.1; p.life -= 0.035;
+  }
+  scorePopups = scorePopups.filter(s => s.life > 0);
+  for (const s of scorePopups) { s.y += s.vy; s.life -= 0.022; }
+
+  updateUI();
+}
+
+function endGame() {
+  clearInterval(timer);
+  state = 'over';
+  if (score > highScore) highScore = score;
+  updateUI();
+}
+
+function updateUI() {
+  const sb = document.getElementById('scoreboard');
+  if (state === 'over') {
+    sb.textContent = `Final: ${score} pts | Best: ${highScore} | Streak: ${highStreak}`;
+  } else {
+    sb.textContent = `Score: ${score} | Time: ${clock}s | Streak: ${streak} | Best: ${highScore}`;
+  }
+}
+
+// ─── DRAW ─────────────────────────────────────────────────────────────────────
+function drawCourt() {
+  // Floor
+  ctx.fillStyle = '#c8963a';
+  ctx.fillRect(0, COURT_Y, W, H - COURT_Y);
+  // Floor lines
+  ctx.strokeStyle = '#e0a84a'; ctx.lineWidth = 1.5;
+  for (let i = 0; i < 6; i++) {
+    ctx.beginPath(); ctx.moveTo(0, COURT_Y + i*14); ctx.lineTo(W, COURT_Y + i*14); ctx.stroke();
+  }
+  // 3-point arc
+  ctx.save();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.setLineDash([6,5]);
+  ctx.beginPath();
+  ctx.arc(PLAYER_X, COURT_Y, 220, -Math.PI * 0.62, -Math.PI * 0.02);
+  ctx.stroke();
+  ctx.setLineDash([]); ctx.restore();
+  // Court background
+  ctx.fillStyle = '#8B4513';
+  ctx.fillRect(0, 0, W, COURT_Y);
+  // Crowd suggestion
+  for (let x = 0; x < W; x += 28) {
+    const h = 10 + Math.sin(x*0.3)*5;
+    ctx.fillStyle = `hsl(${x*1.2}, 40%, ${30 + Math.sin(x)*10}%)`;
+    ctx.fillRect(x, COURT_Y - h - 2, 22, h + 2);
+  }
+  // Wall
+  ctx.fillStyle = '#3a1f0d';
+  ctx.fillRect(0, 0, W, 30);
+}
+
+function drawHoop() {
+  // Backboard
+  ctx.fillStyle = '#ddd';
+  ctx.fillRect(BACKBOARD_X, HOOP_Y - 55, 8, 80);
+  ctx.strokeStyle = '#e85d04'; ctx.lineWidth = 2;
+  ctx.strokeRect(BACKBOARD_X + 1, HOOP_Y - 25, 6, 35);
+
+  // Net
+  ctx.strokeStyle = 'rgba(240,240,240,0.7)'; ctx.lineWidth = 1;
+  const netSegs = 6;
+  for (let i = 0; i <= netSegs; i++) {
+    const nx = RIM_L + (HOOP_W / netSegs) * i;
+    const bx = HOOP_X - 10 + (20 / netSegs) * i;
+    ctx.beginPath(); ctx.moveTo(nx, HOOP_Y); ctx.lineTo(bx, NET_BOTTOM); ctx.stroke();
+  }
+  for (let y = 0; y < 4; y++) {
+    const t = y / 3;
+    const ly = HOOP_Y + t * (NET_BOTTOM - HOOP_Y);
+    const lx = RIM_L + t * 5;
+    const rx = RIM_R - t * 5;
+    ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(rx, ly); ctx.stroke();
+  }
+
+  // Rims
+  ctx.lineWidth = 5; ctx.strokeStyle = '#e85d04'; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(RIM_L, HOOP_Y); ctx.lineTo(RIM_R, HOOP_Y); ctx.stroke();
+}
+
+function drawDefenders() {
+  for (const d of defenders) {
+    // Body
+    ctx.fillStyle = '#1d3557';
+    ctx.fillRect(d.x, d.y + 18, d.w, d.h - 18);
+    // Head
+    ctx.fillStyle = '#f4a261';
+    ctx.beginPath(); ctx.arc(d.x + d.w/2, d.y + 10, 10, 0, Math.PI*2); ctx.fill();
+    // Arms
+    ctx.strokeStyle = '#1d3557'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(d.x + d.w/2, d.y + 24);
+    ctx.lineTo(d.x + (d.dir > 0 ? d.w + 14 : -14), d.y + 16);
+    ctx.stroke();
+    // Legs
+    ctx.beginPath();
+    ctx.moveTo(d.x + 6, d.y + d.h - 4); ctx.lineTo(d.x + 4, d.y + d.h + 12); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(d.x + d.w - 6, d.y + d.h - 4); ctx.lineTo(d.x + d.w - 4, d.y + d.h + 12); ctx.stroke();
+  }
+}
+
+function drawPlayer() {
+  const px = PLAYER_X, py = PLAYER_Y;
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.beginPath(); ctx.ellipse(px, COURT_Y, 18, 5, 0, 0, Math.PI*2); ctx.fill();
+  // Legs
+  ctx.strokeStyle = '#e63946'; ctx.lineWidth = 7; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(px, py+30); ctx.lineTo(px-8, py+52); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(px, py+30); ctx.lineTo(px+8, py+52); ctx.stroke();
+  // Body
+  ctx.fillStyle = '#e63946';
+  ctx.fillRect(px - 13, py, 26, 34);
+  // Arms
+  ctx.strokeStyle = '#f4a261'; ctx.lineWidth = 6;
+  const shootAngle = Math.atan2(mouseY - (py-10), mouseX - PLAYER_X);
+  ctx.beginPath();
+  ctx.moveTo(px, py+10);
+  ctx.lineTo(px + Math.cos(shootAngle)*26, py+10 + Math.sin(shootAngle)*26);
+  ctx.stroke();
+  // Head
+  ctx.fillStyle = '#f4a261';
+  ctx.beginPath(); ctx.arc(px, py - 12, 14, 0, Math.PI*2); ctx.fill();
+}
+
+function drawBall() {
+  // Trail
+  for (let i = 0; i < ball.trail.length; i++) {
+    const t = i / ball.trail.length;
+    ctx.beginPath();
+    ctx.arc(ball.trail[i].x, ball.trail[i].y, BALL_R * t * 0.6, 0, Math.PI*2);
+    ctx.fillStyle = `rgba(230,90,30,${t * 0.18})`;
+    ctx.fill();
+  }
+  // Ball
+  ctx.save(); ctx.translate(ball.x, ball.y); ctx.rotate(ball.spin * shotsLeft);
+  ctx.beginPath(); ctx.arc(0, 0, BALL_R, 0, Math.PI*2);
+  ctx.fillStyle = '#e85d04'; ctx.fill();
+  ctx.strokeStyle = '#7b2d00'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(-BALL_R, 0); ctx.lineTo(BALL_R, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, -BALL_R); ctx.lineTo(0, BALL_R); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, BALL_R, 0, Math.PI*2);
+  ctx.strokeStyle = 'rgba(0,0,0,0.2)'; ctx.lineWidth = 1; ctx.stroke();
+  ctx.restore();
+}
+
+function drawAimLine() {
+  if (state !== 'aiming' && state !== 'charging') return;
+  const angle = Math.atan2(mouseY - (PLAYER_Y - 10), mouseX - PLAYER_X);
+  const power = charging ? Math.min((Date.now() - chargeStart) / 900, 1) : 0.5;
+  const spd = 5 + power * 13;
+  let sx = PLAYER_X, sy = PLAYER_Y - 10;
+  let vx = Math.cos(angle) * spd, vy = Math.sin(angle) * spd;
+  ctx.setLineDash([4, 7]);
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(sx, sy);
+  for (let i = 0; i < 28; i++) {
+    vx *= 0.995; vy += GRAVITY;
+    sx += vx; sy += vy;
+    if (sx > W || sy > COURT_Y) break;
+    ctx.lineTo(sx, sy);
+  }
+  ctx.stroke(); ctx.setLineDash([]);
+
+  // Power bar
+  if (charging) {
+    const barW = 80, barH = 10;
+    const bx = PLAYER_X - barW/2, by = PLAYER_Y + 70;
+    ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fillRect(bx, by, barW, barH);
+    const hue = 120 - power * 120;
+    ctx.fillStyle = `hsl(${hue},90%,50%)`;
+    ctx.fillRect(bx, by, barW * power, barH);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, barW, barH);
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawScorePopups() {
+  for (const s of scorePopups) {
+    ctx.globalAlpha = s.life;
+    ctx.font = `bold 20px var(--font-sans, sans-serif)`;
+    ctx.fillStyle = s.pts > 0 ? '#f6bd60' : '#e63946';
+    ctx.textAlign = 'center';
+    ctx.fillText(s.label, s.x, s.y);
+  }
+  ctx.globalAlpha = 1; ctx.textAlign = 'left';
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#f6bd60';
+  ctx.font = `bold 42px var(--font-sans, sans-serif)`;
+  ctx.textAlign = 'center';
+  ctx.fillText('GAME OVER', W/2, H/2 - 40);
+  ctx.fillStyle = '#fff'; ctx.font = `22px var(--font-sans, sans-serif)`;
+  ctx.fillText(`Score: ${score}   Best: ${highScore}`, W/2, H/2 + 5);
+  ctx.fillStyle = '#aaa'; ctx.font = `15px var(--font-sans, sans-serif)`;
+  ctx.fillText('Click Restart to play again', W/2, H/2 + 40);
+  ctx.textAlign = 'left';
+}
+
+function drawStreak() {
+  if (streak >= 3) {
+    ctx.fillStyle = '#f6bd60'; ctx.font = `bold 14px var(--font-sans, sans-serif)`;
+    ctx.textAlign = 'right';
+    ctx.fillText(`🔥 ${streak} in a row!`, W - 10, 50);
+    ctx.textAlign = 'left';
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  drawCourt();
+  drawHoop();
+  drawDefenders();
+  drawPlayer();
+  drawAimLine();
+  drawBall();
+  drawParticles();
+  drawScorePopups();
+  drawStreak();
+  if (state === 'over') drawGameOver();
+  // Clock display
+  ctx.fillStyle = clock <= 5 ? '#e63946' : '#fff';
+  ctx.font = `bold 18px var(--font-mono, monospace)`;
+  ctx.textAlign = 'right';
+  ctx.fillText(state === 'over' ? 'OVER' : `${clock}s`, W - 12, 26);
+  ctx.textAlign = 'left';
+}
+
+// ─── GAME LOOP ────────────────────────────────────────────────────────────────
+function loop() {
+  update(); draw();
+  animId = requestAnimationFrame(loop);
+}
+
+function togglePause() {
+  paused = !paused;
+  document.getElementById('pauseBtn').textContent = paused ? 'Resume' : 'Pause';
+}
+
+function restartGame() {
+  cancelAnimationFrame(animId);
+  initGame();
+  loop();
+}
+
+// ─── INPUT ────────────────────────────────────────────────────────────────────
+function getPos(e) {
+  const r = canvas.getBoundingClientRect();
+  const scaleX = W / r.width;
+  const scaleY = H / r.height;
+  const src = e.touches ? e.touches[0] : e;
+  return { x: (src.clientX - r.left) * scaleX, y: (src.clientY - r.top) * scaleY };
+}
+
+canvas.addEventListener('mousemove', e => {
+  const {x, y} = getPos(e); mouseX = x; mouseY = y;
+});
+canvas.addEventListener('mousedown', e => {
+  if (state !== 'aiming' && state !== 'over') return;
+  if (state === 'over') { restartGame(); return; }
+  charging = true; chargeStart = Date.now();
+});
+canvas.addEventListener('mouseup', e => {
+  if (!charging || state === 'over') return;
+  const power = Math.min((Date.now() - chargeStart) / 900, 1);
+  const angle = Math.atan2(mouseY - (PLAYER_Y - 10), mouseX - PLAYER_X);
+  if (angle < 0) shoot(power, angle);
+  charging = false;
+});
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const {x, y} = getPos(e); mouseX = x; mouseY = y;
+  if (state === 'over') { restartGame(); return; }
+  charging = true; chargeStart = Date.now();
+}, {passive:false});
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  const {x, y} = getPos(e); mouseX = x; mouseY = y;
+}, {passive:false});
+canvas.addEventListener('touchend', e => {
+  e.preventDefault();
+  if (!charging) return;
+  const power = Math.min((Date.now() - chargeStart) / 900, 1);
+  const angle = Math.atan2(mouseY - (PLAYER_Y - 10), mouseX - PLAYER_X);
+  if (angle < 0) shoot(power, angle);
+  charging = false;
+}, {passive:false});
+
+// ─── START ────────────────────────────────────────────────────────────────────
+initGame();
+loop();
+</script>
